@@ -394,6 +394,28 @@ var macOSScreenTime = health.Register(&health.Warnable{
 	ImpactsConnectivity: true,
 })
 
+// HookDialWebsocket is the hook that lets native clients reach the control
+// server through HTTP proxies that intercept TLS and refuse the
+// "Upgrade: tailscale-control-protocol" request but allow WebSocket
+// upgrades, like browsers use. It's set by the opt-in
+// feature/controlwebsocket package.
+//
+// If the upgrade request gets an HTTP response other than 101 Switching
+// Protocols, the client calls the hook before giving up on that URL.
+var HookDialWebsocket feature.Hook[WebsocketDialer]
+
+// WebsocketDialer is the type of [HookDialWebsocket].
+//
+// It makes a WebSocket connection with the control subprotocol to the control
+// server's upgrade URL u ("http" or "https", the same URL the HTTP upgrade
+// used), sending the Noise handshake initiation message init in the query
+// string as the js/wasm client does. It must make the request with tr, which
+// carries the dialer, proxy and TLS settings of the attempt that failed and
+// has HTTP/2 disabled. The ctx bounds the handshake. It returns a net.Conn
+// that carries the rest of the Noise handshake and the control protocol in
+// binary WebSocket messages.
+type WebsocketDialer func(ctx context.Context, tr *http.Transport, u *url.URL, init []byte) (net.Conn, error)
+
 var HookMakeACEDialer feature.Hook[func(dialer netx.DialFunc, aceHost string, optIP netip.Addr) netx.DialFunc]
 
 // tryURLUpgrade connects to u, and tries to upgrade it to a net.Conn.
@@ -553,6 +575,18 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 	}
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Body.Close()
+		if dialWS, ok := HookDialWebsocket.GetOk(); ok {
+			// The server, or more likely something in front of it, answered
+			// the upgrade request with a normal HTTP response. See whether
+			// it lets a WebSocket through instead.
+			a.logf("controlhttp: %v: got %q for the %s upgrade; trying WebSocket", u.Host, resp.Status, controlhttpcommon.UpgradeHeaderValue)
+			conn, err := dialWS(ctx, tr, u, init)
+			if err == nil {
+				return conn, nil
+			}
+			a.logf("controlhttp: %v: WebSocket fallback failed: %v", u.Host, err)
+		}
 		return nil, fmt.Errorf("unexpected HTTP response: %s", resp.Status)
 	}
 
